@@ -1,0 +1,160 @@
+name: Cost Optimization — Scheduled Scan & Terraform Validate
+
+on:
+  schedule:
+    # Run detection every Monday at 06:00 UTC — results ready for start of week review
+    - cron: "0 6 * * MON"
+  push:
+    branches: [main]
+    paths:
+      - "modules/**"
+      - "scripts/**"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: "Cloud to scan"
+        required: true
+        default: "all"
+        type: choice
+        options: [all, aws, azure]
+      lookback_days:
+        description: "Lookback days for metrics"
+        required: false
+        default: "14"
+
+permissions:
+  id-token: write
+  contents: write   # Needed to commit findings reports back to repo
+  pull-requests: write
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Python lint and unit tests
+  # ---------------------------------------------------------------------------
+  lint:
+    name: Lint & Test Scripts
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install \
+            boto3 \
+            flake8 \
+            black \
+            mypy \
+            pytest
+
+      - name: Black format check
+        run: black --check scripts/
+
+      - name: Flake8 lint
+        run: flake8 scripts/ --max-line-length=120 --ignore=E501,W503
+
+      - name: Run unit tests
+        run: pytest scripts/ -v --tb=short
+        if: always()
+
+  # ---------------------------------------------------------------------------
+  # Terraform validation across all modules
+  # ---------------------------------------------------------------------------
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.0"
+
+      - name: Validate all modules
+        run: |
+          for module in modules/aws/*/ modules/azure/*/; do
+            echo "Validating: $module"
+            terraform -chdir="$module" init -backend=false -input=false
+            terraform -chdir="$module" validate
+            echo "OK: $module"
+          done
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive modules/
+
+  # ---------------------------------------------------------------------------
+  # Scheduled detection scan (runs on schedule + manual trigger)
+  # ---------------------------------------------------------------------------
+  detect:
+    name: Run Cost Detection Scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [lint]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install boto3 azure-mgmt-compute azure-mgmt-monitor \
+                      azure-mgmt-consumption azure-identity tabulate
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_COST_SCAN_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - name: Azure login
+        uses: azure/login@v1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run detection
+        run: |
+          CLOUD="${{ github.event.inputs.cloud || 'all' }}"
+          LOOKBACK="${{ github.event.inputs.lookback_days || '14' }}"
+          python scripts/common/run_all.py \
+            --cloud "$CLOUD" \
+            --aws-region eu-west-1 \
+            --azure-subscription-id "${{ vars.AZURE_SUBSCRIPTION_ID }}" \
+            --lookback-days "$LOOKBACK"
+
+      - name: Generate report
+        run: |
+          DATE=$(date +%Y-%m-%d)
+          python scripts/common/reporter.py \
+            --input "findings/$DATE" \
+            --output "findings/$DATE"
+
+      - name: Upload findings as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cost-findings-${{ github.run_id }}
+          path: findings/
+          retention-days: 90
+
+      - name: Post summary to PR / workflow summary
+        run: |
+          DATE=$(date +%Y-%m-%d)
+          SUMMARY="findings/$DATE/executive-summary.md"
+          if [ -f "$SUMMARY" ]; then
+            cat "$SUMMARY" >> $GITHUB_STEP_SUMMARY
+          fi

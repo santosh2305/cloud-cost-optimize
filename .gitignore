@@ -1,0 +1,39 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+.pytest_cache/
+.mypy_cache/
+
+# Findings — never commit real findings (may contain account IDs, resource names)
+findings/
+!findings/.gitkeep
+!docs/reports/
+
+# Secrets
+*.tfvars
+!*.tfvars.example
+.env
+.env.*
+backend.hcl
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
